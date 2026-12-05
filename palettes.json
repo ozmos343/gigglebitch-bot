@@ -1,0 +1,21 @@
+{
+  "_note": "vendored copy of the 16 shipped palettes (gigglebitch/filters/ascii.py PALETTES) — fallback when GET /palettes?include=builtin is unreachable; the api is the live source.",
+  "palettes": {
+    "aphasia": "  ..??!!",
+    "baroque": " .·:;!|/\\(){}[]~@",
+    "braille_fog": " ⠁⠃⠇⠧⠷⠿",
+    "brutal": " .#",
+    "debt": "  .i1$€£",
+    "dense": " .:-=+*#%@",
+    "liturgical": " .:;coO0@",
+    "low_tide": "  ,.~≈≋@",
+    "matrix": " .01",
+    "meat_printer": " ░▒▓█",
+    "moth_ball": "  .oO0@",
+    "phoneme_soup": "  əɪʊæɔŋʃ",
+    "sparse": "  ..::##@@",
+    "static_litany": "  .:lILX#",
+    "wet_socks": "  ~",
+    "wet_socks_2": "   ~~~≈≈≋Ω"
+  }
+}

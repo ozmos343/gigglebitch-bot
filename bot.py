@@ -42,7 +42,9 @@ slash commands:
     palette / detector's help instead of spending a turn; `help` alone
     says how to ask.
   /dsl [query]
-    the cheat sheet: no query sends DSL-CHEAT-SHEET.md as a file.
+    the cheat sheet: no query fetches it from the api
+    (GET /dsl/cheat-sheet) and sends it as a file, falling back to
+    the vendored DSL-CHEAT-SHEET.md when the api is unreachable.
     with a query (`scanline`, `overlay`, `wet_socks`, `fade`, `syntax`,
     `blends` ...) it answers from the live registry
     (GET /builder/primitives), so the bot and the sheet cannot drift.
@@ -60,9 +62,9 @@ config, all from the environment, nothing hardcoded:
 run:  DISCORD_TOKEN=... GIGGLE_API_URL=http://127.0.0.1:8000 python bot.py
 """
 
-import ast
 import difflib
 import io
+import json
 import os
 import sys
 import time
@@ -160,27 +162,63 @@ _PALETTE_NOTES = {
 
 
 def _load_palette_chars():
-    """exact palette character strings, darkest to brightest, parsed
-    out of the engine itself — gigglebitch/filters/ascii.py PALETTES.
-    parsed with ast, never copied from memory, so the bot's palette
-    answers and the engine cannot drift apart."""
+    """the shipped palette characters, darkest to brightest, from the
+    vendored palettes.json next to this file — the offline fallback.
+    the live source is GET /palettes?include=builtin (see
+    _refresh_palette_chars); the vendored copy is only used when the
+    api cannot be reached, so the bot's palette answers and the
+    engine cannot drift apart while the api is up."""
     try:
-        src = (Path(__file__).resolve().parent / "gigglebitch" / "filters" / "ascii.py"
-               ).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == "PALETTES"
-                    for t in node.targets):
-                chars = ast.literal_eval(node.value)
-                if isinstance(chars, dict):
-                    return {str(k): str(v) for k, v in chars.items()}
+        data = json.loads(
+            (Path(__file__).resolve().parent / "palettes.json"
+             ).read_text(encoding="utf-8"))
+        palettes = data.get("palettes", data) if isinstance(data, dict) else {}
+        if isinstance(palettes, dict):
+            return {str(k): str(v) for k, v in palettes.items()}
     except Exception:
         pass
     return {}
 
 
 _PALETTE_CHARS = _load_palette_chars()
+_PALETTE_CACHE = {"at": 0.0}
+_PALETTE_TTL = 60.0  # seconds; the shipped palettes only change on a redeploy
+
+
+async def _refresh_palette_chars():
+    """refresh the shipped palette characters from the api
+    (GET /palettes?include=builtin). silent no-op on any failure —
+    the vendored palettes.json stays in place."""
+    now = time.monotonic()
+    if now - _PALETTE_CACHE["at"] < _PALETTE_TTL:
+        return
+    _PALETTE_CACHE["at"] = now
+    try:
+        r = await _api_get("/palettes", {"include": "builtin"})
+        r.raise_for_status()
+        fresh = {p["name"]: p["chars"] for p in r.json().get("palettes", [])
+                 if p.get("name") and "chars" in p}
+        if fresh:
+            _PALETTE_CHARS.clear()
+            _PALETTE_CHARS.update(fresh)
+    except Exception:
+        pass
+
+
+async def _get_cheat_sheet():
+    """the full dsl cheat sheet text: the api's GET /dsl/cheat-sheet
+    first, the vendored DSL-CHEAT-SHEET.md when the api is
+    unreachable. raises only when neither is available."""
+    try:
+        r = await _api_get("/dsl/cheat-sheet")
+        r.raise_for_status()
+        text = r.text
+        if text.strip():
+            return text
+    except Exception:
+        pass
+    return (Path(__file__).resolve().parent / "DSL-CHEAT-SHEET.md"
+            ).read_text(encoding="utf-8")
 
 _DETECTOR_DESCRIPTIONS = {
     "lightness": "brightness",
@@ -702,15 +740,14 @@ async def glitch(
 @app_commands.autocomplete(query=dsl_query_autocomplete)
 async def dsl_cmd(interaction: discord.Interaction, query: str | None = None):
     if not query:
-        # full sheet as a file: read the repo's DSL-CHEAT-SHEET.md live
-        # at command time, never a hardcoded copy.
+        # full sheet as a file: the api's GET /dsl/cheat-sheet first,
+        # the vendored DSL-CHEAT-SHEET.md when the api is unreachable.
         await interaction.response.defer(ephemeral=True)
-        path = Path(__file__).resolve().parent / "DSL-CHEAT-SHEET.md"
         try:
-            text = path.read_text(encoding="utf-8")
+            text = await _get_cheat_sheet()
         except Exception as e:
             await interaction.followup.send(
-                f"could not read the cheat sheet file: {e}", ephemeral=True)
+                f"could not read the cheat sheet: {e}", ephemeral=True)
             return
         await interaction.followup.send(
             content="gigglebitch dsl cheat sheet — 29 effects, 20 blends "
@@ -727,6 +764,7 @@ async def dsl_cmd(interaction: discord.Interaction, query: str | None = None):
         await interaction.followup.send(
             f"could not reach the gigglebitch api: {e}", ephemeral=True)
         return
+    await _refresh_palette_chars()
     customs = await _get_custom_palettes(interaction.user.id, interaction.guild_id)
     await interaction.followup.send(
         _clip_reply(_resolve_dsl_query(reg, query, customs)), ephemeral=True)
@@ -1290,6 +1328,7 @@ async def on_message(message: discord.Message):
             return
         guild_id = message.guild.id if getattr(message, "guild", None) else None
         customs = await _get_custom_palettes(message.author.id, guild_id)
+        await _refresh_palette_chars()
         arg = text[4:].strip()
         await message.channel.send(_clip_reply(_resolve_dsl_query(reg, arg, customs)))
         return
