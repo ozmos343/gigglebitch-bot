@@ -1,5 +1,13 @@
 """verify the gigglebitch dsl help: /dsl command + in-thread `help`.
 
+the bot is standalone: it holds no engine and reads no engine files.
+palette characters come from the api (GET /palettes?include=builtin)
+with palettes.json vendored here as the offline fallback; the full
+cheat sheet comes from the api (GET /dsl/cheat-sheet) with
+DSL-CHEAT-SHEET.md vendored here as the offline fallback; query
+answers come from the live registry shape, vendored here as
+primitives.json for the offline checks.
+
 checks (no server, no discord login — the bot module is imported and
 its pure helpers + on_message are driven with mocks):
   - /dsl exists in the command tree, with an optional `query` param
@@ -11,8 +19,11 @@ its pure helpers + on_message are driven with mocks):
     blend name is the fade type and the opacity is the fade amount,
     default normal 1.0 — and "there is no fade type" appears nowhere
     in bot.py, the cheat sheet, or the README
-  - the full-sheet path reads DSL-CHEAT-SHEET.md from disk (the single
-    source for the file attachment)
+  - the full-sheet path fetches GET /dsl/cheat-sheet and falls back
+    to the vendored DSL-CHEAT-SHEET.md when the api is unreachable
+  - palette characters: the vendored palettes.json matches the
+    registry's 16 palettes, and the bot answers with those exact
+    characters; a refresh from the api replaces them
   - `help <effect>` in a builder thread answers with that filter's
     help and makes NO turn call and NO model call (no POST to /turn);
     bare `help` answers with how to ask, also with no turn call;
@@ -48,10 +59,11 @@ def check(name, ok, detail=""):
 
 
 class FakeResp:
-    def __init__(self, status_code, payload=None, content=b""):
+    def __init__(self, status_code, payload=None, content=b"", text=""):
         self.status_code = status_code
         self._payload = payload if payload is not None else {}
         self.content = content
+        self.text = text
 
     def json(self):
         return self._payload
@@ -81,19 +93,16 @@ def main():
     a = bot._resolve_dsl_query(reg, "wet_socks")
     check("palette: wet_socks detail",
           "wet_socks" in a and "palette" in a, a[:200])
-    # palette characters come from the engine file, not from memory:
-    # parse gigglebitch/filters/ascii.py PALETTES independently and compare
-    import ast as _ast
-    _src = (HERE / "gigglebitch" / "filters" / "ascii.py").read_text(encoding="utf-8")
-    _engine_palettes = {}
-    for _node in _ast.parse(_src).body:
-        if isinstance(_node, _ast.Assign) and any(
-                isinstance(t, _ast.Name) and t.id == "PALETTES" for t in _node.targets):
-            _engine_palettes = _ast.literal_eval(_node.value)
-    check("bot palette chars == engine PALETTES (parsed, not copied)",
+    # palette characters come from the vendored palettes.json (the
+    # offline fallback for GET /palettes?include=builtin) — the bot
+    # must answer with exactly those characters.
+    _vendored = json.loads((HERE / "palettes.json").read_text(encoding="utf-8"))
+    _engine_palettes = _vendored["palettes"]
+    check("bot palette chars == vendored palettes.json (16, registry names)",
           bot._PALETTE_CHARS == _engine_palettes
-          and len(bot._PALETTE_CHARS) == len(reg["palettes"]) == 16,
-          f"bot={len(bot._PALETTE_CHARS)} engine={len(_engine_palettes)}")
+          and len(bot._PALETTE_CHARS) == len(reg["palettes"]) == 16
+          and set(bot._PALETTE_CHARS) == set(reg["palettes"]),
+          f"bot={len(bot._PALETTE_CHARS)} vendored={len(_engine_palettes)}")
     check("palette answer shows exact characters, darkest to brightest",
           all(f"`{_engine_palettes[p]}`" in bot._resolve_dsl_query(reg, p)
               for p in reg["palettes"]),
@@ -189,12 +198,74 @@ def main():
               "there is no fade type" not in text.lower()
               and "there is no fade" not in text.lower(), "")
 
-    # ---- cheat sheet is the single source for the file attachment ----
+    # ---- cheat sheet: api first, vendored file as the fallback ----
     check("cheat sheet exists and is the full sheet",
           len(sheet) > 10000 and "## fades — the blend is the fade" in sheet,
           f"{len(sheet)} chars")
     check("cheat sheet help section matches the bot",
           "/dsl query:scanline" in sheet and "help scanline" in sheet, "")
+    check("cheat sheet lists all 20 blends + Photoshop note",
+          all(f"`{b['name']}`" in sheet for b in reg["blends"])
+          and "Photoshop" in sheet
+          and "fade` is accepted as a synonym" in sheet, "")
+
+    async def _cheat_down():
+        async def _raise(path, params=None):
+            raise RuntimeError("api down")
+        bot._api_get = _raise
+        return await bot._get_cheat_sheet()
+
+    check("cheat sheet falls back to the vendored file when the api is down",
+          asyncio.run(_cheat_down()) == sheet, "")
+
+    async def _cheat_up():
+        async def _serve(path, params=None):
+            return FakeResp(200, text="live sheet from the api")
+        bot._api_get = _serve
+        return await bot._get_cheat_sheet()
+
+    check("cheat sheet prefers the api when it answers",
+          asyncio.run(_cheat_up()) == "live sheet from the api", "")
+
+    async def _pal_refresh():
+        async def _serve(path, params=None):
+            return FakeResp(200, {"palettes": [
+                {"name": "dense", "chars": " .:-=+*#%@", "source": "global"}]})
+        bot._api_get = _serve
+        bot._PALETTE_CACHE = {"at": 0.0}
+        await bot._refresh_palette_chars()
+        return dict(bot._PALETTE_CHARS)
+
+    got = asyncio.run(_pal_refresh())
+    check("palette refresh from the api replaces the vendored chars",
+          got.get("dense") == " .:-=+*#%@", f"{got.get('dense')!r}")
+    bot._PALETTE_CHARS = bot._load_palette_chars()
+
+    # ---- bot answers from the blends batch (moved from test_blends) ----
+    a = bot._resolve_dsl_query(reg, "blend")
+    check("bot: query blend lists all 20 blends",
+          all(b["name"] in a for b in reg["blends"]), f"{len(a)} chars")
+    a = bot._resolve_dsl_query(reg, "fade")
+    check("bot: query fade lists all 20 blends too",
+          all(b["name"] in a for b in reg["blends"]), f"{len(a)} chars")
+    a = bot._resolve_dsl_query(reg, "soft_light")
+    check("bot: query soft_light has its detail",
+          "soft_light" in a and "softly" in a, a[:200])
+
+    # ---- bot palette commands (moved from test_ascii_features) ----
+    cmds = {cmd.name: cmd for cmd in bot.bot.tree.get_commands()}
+    save_cmd = None
+    if "palette" in cmds:
+        save_cmd = next((s for s in cmds["palette"].commands if s.name == "save"), None)
+    params = {p.name for p in getattr(save_cmd, "parameters", [])} if save_cmd else set()
+    check("bot: /palette save has a default_mode parameter",
+          "default_mode" in params, f"{sorted(params)}")
+    alpha = "abcdefghijklmnopqrstuvwxyz"
+    customs = {"alphabet2": {"name": "alphabet2", "chars": alpha,
+                             "source": "user", "default_mode": "density"}}
+    a = bot._resolve_dsl_query(reg, "alphabet2", customs)
+    check("bot: /dsl query for a custom palette shows its default mode",
+          "alphabet2" in a and alpha in a and "density" in a, a[:300])
 
     # ---- /dsl in the command tree, query optional ----
     env = dict(os.environ, DISCORD_TOKEN="x", GIGGLE_API_URL="http://127.0.0.1:8000")
