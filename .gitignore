@@ -1,10 +1,4 @@
 .venv/
 __pycache__/
 *.pyc
-data-local/
 .env
-*.db
-data/library/
-data/builder/
-data/presets-user/index.json
-rust/gigglebitch-core/target/
