@@ -267,6 +267,47 @@ def main():
     check("bot: /dsl query for a custom palette shows its default mode",
           "alphabet2" in a and alpha in a and "density" in a, a[:300])
 
+    # ---- command-tree inventory (moved from test_builder.py) ----
+    cmds = {c.name: c for c in bot.bot.tree.get_commands()}
+    check("bot: /glitch, /dsl, /preset, /palette, /library all exist",
+          {"glitch", "dsl", "preset", "palette", "library"} <= set(cmds),
+          f"{sorted(cmds)}")
+    preset_cmds = {c.name for c in cmds["preset"].commands} if "preset" in cmds else set()
+    check("bot: /preset has save, list, delete, share, build",
+          preset_cmds == {"save", "list", "delete", "share", "build"}, f"{sorted(preset_cmds)}")
+    palette_cmds = {c.name for c in cmds["palette"].commands} if "palette" in cmds else set()
+    check("bot: /palette has save, list, delete, share",
+          palette_cmds == {"save", "list", "delete", "share"}, f"{sorted(palette_cmds)}")
+    library_cmds = {c.name for c in cmds["library"].commands} if "library" in cmds else set()
+    check("bot: /library has add, list, show, delete, share, unshare",
+          library_cmds == {"add", "list", "show", "delete", "share", "unshare"},
+          f"{sorted(library_cmds)}")
+    build = next((c for c in cmds["preset"].commands if c.name == "build"),
+                 None) if "preset" in cmds else None
+    bparams = {p.name for p in getattr(build, "parameters", [])} if build else set()
+    check("bot: /preset build has image + image_id params",
+          "image_id" in bparams and "image" in bparams, f"{sorted(bparams)}")
+    add = next((c for c in cmds["library"].commands if c.name == "add"),
+               None) if "library" in cmds else None
+    share = next((c for c in cmds["library"].commands if c.name == "share"),
+                 None) if "library" in cmds else None
+    add_params = {p.name for p in getattr(add, "parameters", [])} if add else set()
+    share_params = {p.name for p in getattr(share, "parameters", [])} if share else set()
+    check("bot: /library add has scope param, /library share has copy param",
+          "scope" in add_params and "copy" in share_params,
+          f"add={sorted(add_params)} share={sorted(share_params)}")
+
+    # ---- custom-palette queries (moved from test_palettes.py) ----
+    customs = {"inkblot": {"name": "inkblot", "chars": " .#@", "source": "user"}}
+    a = bot._resolve_dsl_query(reg, "inkblot", customs)
+    check("/dsl query:<custom palette> answers with its characters",
+          "inkblot" in a and " .#@" in a and "custom" in a, a[:200])
+    a = bot._resolve_dsl_query(reg, "palettes", customs)
+    check("/dsl query:palettes lists customs with characters",
+          "inkblot" in a and " .#@" in a, a[:300])
+    check("bot /dsl autocomplete includes custom palette names",
+          "inkblot" in bot._dsl_all_names(reg, customs), "")
+
     # ---- /dsl in the command tree, query optional ----
     env = dict(os.environ, DISCORD_TOKEN="x", GIGGLE_API_URL="http://127.0.0.1:8000")
     out = subprocess.run(
